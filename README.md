@@ -1,5 +1,7 @@
 # Wi-Fi Sentinel (Android collector)
 
+> Part of the [**Wireless Scope suite**](https://github.com/b-3llum/wireless-scope-suite).
+
 The real-target front end for the UReCA study: an **unrooted-phone** collector and
 on-device detector for Evil Twin / Rogue AP attacks. It mirrors the macOS `wireless-scope`
 tool so both write **one comparable dataset** — the project's first contribution.
