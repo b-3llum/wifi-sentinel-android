@@ -4,6 +4,24 @@ The real-target front end for the UReCA study: an **unrooted-phone** collector a
 on-device detector for Evil Twin / Rogue AP attacks. It mirrors the macOS `wireless-scope`
 tool so both write **one comparable dataset** — the project's first contribution.
 
+## Part of the Wireless Scope suite
+
+Three client-side Evil Twin / Rogue AP detectors for the UReCA study (PSU), sharing one
+append-only dataset (`samples.jsonl` + `samples.csv`; on-device under app storage, `adb
+pull` to merge) and one detection core (feature schema + hybrid expert-system rules +
+RAIM), ported per platform so their samples merge into one comparable dataset:
+
+| Repo | What it is | `collector` |
+|------|------------|-------------|
+| [wireless-scope](https://github.com/b-3llum/wireless-scope) | Rust core (`ws-core`) + egui GUI; live serial (Cardputer), probe engine, 2D/3D/graph/RAIM views | `mac` |
+| [wireless-scope-mac](https://github.com/b-3llum/wireless-scope-mac) | Native macOS / SwiftUI; CoreWLAN live readout | `mac-swift` |
+| **[wifi-sentinel-android](https://github.com/b-3llum/wifi-sentinel-android)** *(this repo)* | Kotlin / Compose; unrooted phone (the real target) | `android` |
+
+Schema and rules are kept in lockstep across the three (same snake_case JSON keys, enum
+wire values, rule codes/weights/thresholds) so a verdict is identical whatever collector
+produced the sample. `wan_hops`/`gateway_mac` are null here due to unrooted-Android limits.
+Detection-only across the suite: no deauth, no beacon/rogue-AP transmission.
+
 Detection and analysis only. It reads scan results and sends ordinary client probes
 (DNS, a TCP connect, an HTTPS fetch) after you join a network. It never transmits raw
 frames, deauths, or stands up a rogue AP.
