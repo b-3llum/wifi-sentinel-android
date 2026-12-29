@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compose supplies the real colors via MaterialTheme; this is just the
+         launch/window theme, kept dependency-free (platform Material). -->
+    <style name="Theme.WifiSentinel" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+</resources>

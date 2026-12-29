@@ -1,0 +1,43 @@
+# Wi-Fi Sentinel (Android collector)
+
+The real-target front end for the UReCA study: an **unrooted-phone** collector and
+on-device detector for Evil Twin / Rogue AP attacks. It mirrors the macOS `wireless-scope`
+tool so both write **one comparable dataset** — the project's first contribution.
+
+Detection and analysis only. It reads scan results and sends ordinary client probes
+(DNS, a TCP connect, an HTTPS fetch) after you join a network. It never transmits raw
+frames, deauths, or stands up a rogue AP.
+
+## Build
+
+Open the folder in **Android Studio** (Koala / 2024.1+), let it sync, and Run on a device
+(emulators have no real Wi-Fi). Gradle 8.9, AGP 8.7, Kotlin 2.0, Compose, minSdk 26.
+(The Gradle wrapper JAR is not checked in; Android Studio regenerates it on first sync, or
+run `gradle wrapper` once.)
+
+## Schema parity — the point of this app
+
+`model/Schema.kt` is a field-for-field mirror of `ws-core/src/schema.rs`: same JSON
+(snake_case) keys and enum values, so a `samples.jsonl` line from the phone parses in the
+Rust tooling and merges with the macOS output. `detect/Rules.kt` mirrors `ws-core/src/rules.rs`
+(same codes, weights, thresholds) so the phone runs the same hybrid expert system offline.
+**Keep the two in lockstep** when either changes.
+
+## Use
+
+1. Grant location (Android needs it to read SSID/BSSID).
+2. Join the network to characterise, set Label / Venue, confirm the auto-filled SSID/BSSID/Security.
+3. **Run probe** → on-device verdict (LEGIT / SUSPICIOUS / ROGUE) with per-finding evidence.
+   `[sound]` findings are provable hard rules (TLS MITM, DNS rewriting).
+4. **Save sample** → `…/Android/data/com.ureca.wifisentinel/files/wifi-sentinel-data/`
+   `samples.jsonl` + `samples.csv`. Pull with `adb pull` and merge with the Mac data.
+
+## Android limits (documented for the write-up)
+
+- `ACCESS_FINE_LOCATION` + location services ON are required for SSID/BSSID.
+- `wan_hops` (leading private/CGNAT hops) needs traceroute — not possible unrooted without a
+  `VpnService` TUN, so it is left null here (the macOS collector fills it). Field kept for parity.
+- `gateway_mac` is not readable from the ARP table on an unrooted device (left null).
+- Probes reach `ipinfo.io`, `connectivitycheck.gstatic.com`, `1.1.1.1` and your pinned host.
+  No personal data is sent. A saved sample records your network's router/DNS details — scrub
+  before sharing.
