@@ -16,6 +16,7 @@ RAIM), ported per platform so their samples merge into one comparable dataset:
 | [wireless-scope](https://github.com/b-3llum/wireless-scope) | Rust core (`ws-core`) + egui GUI; live serial (Cardputer), probe engine, 2D/3D/graph/RAIM views | `mac` |
 | [wireless-scope-mac](https://github.com/b-3llum/wireless-scope-mac) | Native macOS / SwiftUI; CoreWLAN live readout | `mac-swift` |
 | **[wifi-sentinel-android](https://github.com/b-3llum/wifi-sentinel-android)** *(this repo)* | Kotlin / Compose; unrooted phone (the real target) | `android` |
+| [pocket-claude](https://github.com/b-3llum/pocket-claude) | M5 Cardputer firmware — companion device read over USB serial; also an on-device Claude chat client | — |
 
 Schema and rules are kept in lockstep across the three (same snake_case JSON keys, enum
 wire values, rule codes/weights/thresholds) so a verdict is identical whatever collector
