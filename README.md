@@ -33,8 +33,10 @@ frames, deauths, or stands up a rogue AP.
 
 Open the folder in **Android Studio** (Koala / 2024.1+), let it sync, and Run on a device
 (emulators have no real Wi-Fi). Gradle 8.9, AGP 8.7, Kotlin 2.0, Compose, minSdk 26.
-(The Gradle wrapper JAR is not checked in; Android Studio regenerates it on first sync, or
-run `gradle wrapper` once.)
+
+From the command line (JDK 17, Android SDK platform-35 + build-tools 35.0.0, and a
+`local.properties` with `sdk.dir=`): `./gradlew assembleDebug`. A prebuilt debug APK is
+attached to each [release](https://github.com/b-3llum/wifi-sentinel-android/releases).
 
 ## Schema parity — the point of this app
 
