@@ -2,32 +2,39 @@ package com.ureca.wifisentinel.collect
 
 import android.content.Context
 import android.net.ConnectivityManager
-import android.net.wifi.WifiManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import com.ureca.wifisentinel.model.ProbeFeatures
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.BufferedReader
 import java.net.HttpURLConnection
-import java.net.InetAddress
-import java.net.Socket
+import java.net.Inet4Address
 import java.net.URL
+import java.security.cert.CertificateException
+import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
-import kotlin.math.sqrt
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLPeerUnverifiedException
 
 /**
- * Live L3/L7 probe engine — the Android counterpart to the Rust `probes.rs`.
- * Each measurement is ordinary client traffic (DNS, a TCP connect, an HTTPS
- * fetch); nothing injects frames. Every sub-probe is best-effort and isolated,
- * so one failure never aborts the rest.
+ * Live L3/L7 probe engine. Each measurement is ordinary client traffic; nothing
+ * injects frames. Every sub-probe is best-effort: a failed one is left null
+ * ("not measured") and never aborts the rest.
  *
- * Android constraints worth noting for the thesis:
- *  - `wan_hops` (leading private/CGNAT hops) needs traceroute, which an
- *    unrooted app cannot do without a VpnService TUN. Left null here for
- *    schema parity; the macOS collector fills it.
- *  - BSSID/RSSI need ACCESS_FINE_LOCATION and location services on.
+ * Everything is tied to the Wi-Fi network. Android keeps mobile data as the default
+ * route while a Wi-Fi has no working internet, so unbound probes could silently
+ * measure the phone carrier instead.
+ *
+ * Not available to an unrooted app, so not collected: the gateway's MAC, raw TCP
+ * window and option order, IP ID, and the IPv6 RA's M/O flags.
  */
-class ProbeEngine(private val ctx: Context) {
+class ProbeEngine(ctx: Context) {
+
+    private val cm = ctx.applicationContext
+        .getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     data class Config(
         val wanAnchor: String = "1.1.1.1",
@@ -35,155 +42,178 @@ class ProbeEngine(private val ctx: Context) {
         val pinnedHost: String = "example.com",
     )
 
-    suspend fun collect(cfg: Config = Config()): Pair<ProbeFeatures, List<String>> =
+    /** The Wi-Fi network this phone has joined, even when it is not the default route. */
+    @Suppress("DEPRECATION") // allNetworks: the replacement is callback-only
+    fun wifiNetwork(): Network? = cm.allNetworks.firstOrNull { n ->
+        cm.getNetworkCapabilities(n)?.let {
+            it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        } == true
+    }
+
+    suspend fun collect(net: Network, cfg: Config = Config()): Pair<ProbeFeatures, List<String>> =
         withContext(Dispatchers.IO) {
             val log = mutableListOf<String>()
+            val lp = cm.getLinkProperties(net)
+            val addresses = lp?.linkAddresses.orEmpty()
+            val dnsServers = lp?.dnsServers.orEmpty()
+            val gwIp = lp?.routes?.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }
+                ?.gateway?.hostAddress
+            val own = addresses.firstOrNull { it.address is Inet4Address }
+            val wifiIsDefault = cm.activeNetwork == net
+            val ping = Ping(lp?.interfaceName, wifiIsDefault)
+            val local = LocalProbes(net, lp?.interfaceName)
+            log += "gateway: ${gwIp ?: "?"} · wifi is default route: $wifiIsDefault"
+            log += "dns: ${dnsServers.joinToString { it.hostAddress.orEmpty() }}"
 
-            val (gwIp, dns) = gatewayAndDns()
-            log += "gateway: ${gwIp ?: "?"}"
-            log += "dns: ${dns.joinToString()}"
+            // ---- Tier 1: local. Timing first, while nothing else is on the air.
+            val gwTimes = gwIp?.let { latency(ping, local, it) }
+            log += "gateway rtt ${fmt(gwTimes?.rttMs)} ms (${gwTimes?.method ?: "no answer"}) · " +
+                "ttl ${gwTimes?.ttl ?: "?"} · slope ${fmt(gwTimes?.slope)} us/kB"
 
-            val rttGw = gwIp?.let { median(pingTimes(it, 443)) }
-            val wanTimes = pingTimes(cfg.wanAnchor, 443)
-            val rttWan = median(wanTimes)
-            val jitter = stddev(wanTimes)
-            log += "rtt gw ${fmt(rttGw)} ms · wan ${fmt(rttWan)} ms · jitter ${fmt(jitter)} ms"
+            val peers = own?.let {
+                NetMath.adjacentPeers(it.address as Inet4Address, it.prefixLength, gwIp)
+            }.orEmpty()
+            val peerReply = local.peersReply(peers)?.let { it || peers.any { ip -> ping.echo(ip) != null } }
+            log += "neighbours probed: ${peers.size} · replied: ${peerReply ?: "?"}"
 
-            val (pub, org) = publicIpAsn()
-            log += "egress: ${pub ?: "?"} · ${org ?: "?"}"
+            val ports = gwIp?.let { gw ->
+                listOf(22, 53, 80).map { async { local.tcp(gw, it).name.lowercase(Locale.ROOT) } }.awaitAll()
+            }
+            val services = gwIp?.let { local.gatewayServices(it) }
+            log += "gateway ports 22/53/80: ${ports?.joinToString("/") ?: "?"}"
+            log += "gateway mdns ${services?.mdns} · llmnr ${services?.llmnr} · ssdp ${services?.ssdp}" +
+                " ${services?.names.orEmpty()}"
 
-            val hijack = dnsHijack(cfg.controlDomain)
-            val wildcard = dnsWildcard()
+            val v6 = NetMath.ipv6PrefixType(addresses.map { it.address })
+            log += "ipv6: $v6"
+
+            val resolver = dnsServers.firstOrNull()
+            val control = resolver?.let { local.dnsA(it, cfg.controlDomain) }
+            // Sound only once past a login page: a public name must not map to a private address.
+            val hijack = control?.addresses?.takeIf { it.isNotEmpty() }?.any(NetMath::isPrivateV4)
+            val nx = resolver?.let { local.dnsA(it, "nx-${System.currentTimeMillis()}.invalid") }
+            val wildcard = when {
+                nx == null -> null
+                nx.addresses.isNotEmpty() -> true
+                nx.rcode == DnsMessage.NXDOMAIN || nx.rcode == DnsMessage.NOERROR -> false
+                else -> null
+            }
             log += "dns hijack: $hijack · wildcard: $wildcard"
 
-            val portal = captivePortal()
+            // ---- Tier 2: needs internet access.
+            val portal = captivePortal(net)
             log += "captive portal: $portal"
-
-            val mitm = tlsMitm(cfg.pinnedHost)
+            val wan = latency(ping, local, cfg.wanAnchor)
+            log += "wan rtt ${fmt(wan.rttMs)} ms (${wan.method ?: "no answer"}) · " +
+                "jitter ${fmt(wan.jitterMs)} ms · slope ${fmt(wan.slope)} us/kB"
+            val hops = leadingPrivateHops(ping, cfg.wanAnchor)
+            log += "private hops: ${hops ?: "?"}"
+            val (pub, org) = publicIpAsn(net)
+            log += "egress: ${pub ?: "?"} · ${org ?: "?"}"
+            val mitm = tlsMitm(net, cfg.pinnedHost)
             log += "tls mitm (${cfg.pinnedHost}): $mitm"
 
-            val f = ProbeFeatures(
+            ProbeFeatures(
                 gatewayIp = gwIp,
                 gatewayMac = null, // ARP table not readable on unrooted Android
-                dhcpDns = dns,
+                dhcpDns = dnsServers.mapNotNull { it.hostAddress }.distinct(),
                 publicIp = pub,
                 publicAsnOrg = org,
-                wanHops = null,
-                rttGatewayMs = rttGw,
-                rttWanMs = rttWan,
-                rttWanJitterMs = jitter,
+                wanHops = hops,
+                rttGatewayMs = gwTimes?.rttMs,
+                rttWanMs = wan.rttMs,
+                rttWanJitterMs = wan.jitterMs,
                 dnsHijack = hijack,
                 dnsWildcard = wildcard,
                 captivePortal = portal,
                 tlsMitm = mitm,
+                rttGatewayMethod = gwTimes?.method,
+                rttWanMethod = wan.method,
+                peersProbed = peers.size,
+                peerReplied = peerReply,
+                gwMdnsReplied = services?.mdns,
+                gwLlmnrReplied = services?.llmnr,
+                gwSsdpReplied = services?.ssdp,
+                gwServiceNames = services?.names.orEmpty(),
+                gwPort22 = ports?.get(0),
+                gwPort53 = ports?.get(1),
+                gwPort80 = ports?.get(2),
+                gwTtl = gwTimes?.ttl,
+                gwTtlClass = NetMath.ttlClass(gwTimes?.ttl),
+                ipv6RaPrefixType = v6,
+                gwRttByteSlopeUsPerKb = gwTimes?.slope,
+                rttByteSlopeUsPerKb = wan.slope,
+            ) to log
+        }
+
+    private class Latency(
+        val rttMs: Float?, val jitterMs: Float?, val ttl: Int?, val slope: Float?, val method: String?,
+    )
+
+    /** Interleaved 64- and 1400-byte pings; falls back to TCP connects if ICMP is ignored. */
+    private fun latency(ping: Ping, local: LocalProbes, host: String, n: Int = 5): Latency {
+        val small = mutableListOf<Ping.Echo>()
+        val large = mutableListOf<Ping.Echo>()
+        for (i in 0 until n) {
+            ping.echo(host, SMALL)?.let { small += it }
+            if (i == 1 && small.isEmpty()) break // two in a row unanswered
+            ping.echo(host, LARGE)?.let { large += it }
+        }
+        if (small.isNotEmpty()) {
+            val s = small.map { it.rttMs }
+            val rtt = NetMath.median(s)
+            return Latency(
+                rtt, NetMath.stddev(s), small.first().ttl,
+                NetMath.slopeUsPerKb(rtt, NetMath.median(large.map { it.rttMs }), LARGE - SMALL), "icmp",
             )
-            f to log
         }
-
-    @Suppress("DEPRECATION")
-    private fun gatewayAndDns(): Pair<String?, List<String>> {
-        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val lp = cm.activeNetwork?.let { cm.getLinkProperties(it) }
-        val dns = lp?.dnsServers?.mapNotNull { it.hostAddress }?.distinct().orEmpty()
-        val gw = lp?.routes?.firstOrNull { it.isDefaultRoute }?.gateway?.hostAddress
-            ?: run {
-                val wifi = ctx.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                intToIp(wifi.dhcpInfo.gateway)
-            }
-        return gw to dns
+        val t = (0 until n).mapNotNull { local.tcpRtt(host, 443) }
+        return Latency(NetMath.median(t), NetMath.stddev(t), null, null, if (t.isEmpty()) null else "tcp")
     }
 
-    private fun intToIp(v: Int): String? =
-        if (v == 0) null else "${v and 0xff}.${v shr 8 and 0xff}.${v shr 16 and 0xff}.${v shr 24 and 0xff}"
-
-    /** TCP connect times (ms) as a latency proxy that works without ICMP perms. */
-    private fun pingTimes(host: String, port: Int, n: Int = 5): List<Float> =
-        (0 until n).mapNotNull {
-            try {
-                val t0 = System.nanoTime()
-                Socket().use { it.connect(java.net.InetSocketAddress(host, port), 1500) }
-                (System.nanoTime() - t0) / 1_000_000f
-            } catch (_: Exception) { null }
+    /** Private/CGNAT hops before the first public one, as the macOS collector counts them. */
+    private fun leadingPrivateHops(ping: Ping, anchor: String): Int? {
+        for (ttl in 1..8) {
+            val ip = ping.hop(anchor, ttl) ?: return if (ttl == 1) null else ttl - 1
+            if (!NetMath.isPrivateV4(ip)) return ttl - 1
         }
-
-    private fun median(xs: List<Float>): Float? =
-        if (xs.isEmpty()) null else xs.sorted()[xs.size / 2]
-
-    private fun stddev(xs: List<Float>): Float? {
-        if (xs.size < 2) return null
-        val m = xs.average().toFloat()
-        return sqrt(xs.map { (it - m) * (it - m) }.sum() / (xs.size - 1))
+        return 8
     }
 
-    private fun fmt(v: Float?) = v?.let { "%.1f".format(it) } ?: "?"
-
-    private fun isPrivate(ip: String): Boolean {
-        val o = ip.split(".").mapNotNull { it.toIntOrNull() }
-        if (o.size != 4) return false
-        return when {
-            o[0] == 10 || o[0] == 127 || o[0] == 0 -> true
-            o[0] == 169 && o[1] == 254 -> true
-            o[0] == 192 && o[1] == 168 -> true
-            o[0] == 172 && o[1] in 16..31 -> true
-            o[0] == 100 && o[1] in 64..127 -> true
-            else -> false
-        }
-    }
-
-    private fun publicIpAsn(): Pair<String?, String?> = try {
-        val body = httpGet(URL("https://ipinfo.io/json"), 8000)
+    private fun publicIpAsn(net: Network): Pair<String?, String?> = try {
+        val c = net.openConnection(URL("https://ipinfo.io/json")) as HttpURLConnection
+        c.connectTimeout = 8000; c.readTimeout = 8000
+        c.setRequestProperty("User-Agent", "wifi-sentinel")
+        val body = try { c.inputStream.bufferedReader().use { it.readText() } } finally { c.disconnect() }
         val j = JSONObject(body)
         j.optString("ip").ifEmpty { null } to j.optString("org").ifEmpty { null }
     } catch (_: Exception) { null to null }
 
-    /** Sound: a public hostname resolving to a private/bogon address is tampering. */
-    private fun dnsHijack(domain: String): Boolean? = try {
-        val local = InetAddress.getAllByName(domain).mapNotNull { it.hostAddress }
-        if (local.isEmpty()) null else local.any { isPrivate(it) }
-    } catch (_: Exception) { null }
-
-    /** Sound: a name under reserved .invalid must never resolve. */
-    private fun dnsWildcard(): Boolean? = try {
-        InetAddress.getAllByName("nx-${System.currentTimeMillis()}.invalid")
-        true // resolved → fabricated answer
-    } catch (_: java.net.UnknownHostException) {
-        false
-    } catch (_: Exception) {
-        null
-    }
-
-    private fun captivePortal(): Boolean? = try {
-        val c = (URL("http://connectivitycheck.gstatic.com/generate_204").openConnection() as HttpURLConnection)
+    private fun captivePortal(net: Network): Boolean? = try {
+        val c = net.openConnection(URL("http://connectivitycheck.gstatic.com/generate_204")) as HttpURLConnection
         c.connectTimeout = 6000; c.readTimeout = 6000; c.instanceFollowRedirects = false
-        val code = c.responseCode
-        c.disconnect()
-        code != 204
+        try { c.responseCode != 204 } finally { c.disconnect() }
     } catch (_: Exception) { null }
 
-    /** curl exit-60 equivalent: a cert that fails public-root validation = MITM. */
-    private fun tlsMitm(host: String): Boolean? = try {
-        val c = (URL("https://$host/").openConnection() as HttpsURLConnection)
+    /** True only for a certificate problem. Other handshake failures prove nothing. */
+    private fun tlsMitm(net: Network, host: String): Boolean? = try {
+        val c = net.openConnection(URL("https://$host/")) as HttpsURLConnection
         c.connectTimeout = 8000; c.readTimeout = 8000
-        c.connect()
-        c.serverCertificates // forces the handshake/validation
-        c.disconnect()
+        try { c.responseCode } finally { c.disconnect() } // forces handshake and validation
         false
-    } catch (_: javax.net.ssl.SSLHandshakeException) {
+    } catch (_: SSLPeerUnverifiedException) {
         true
-    } catch (_: java.security.cert.CertificateException) {
-        true
+    } catch (e: SSLException) {
+        if (generateSequence<Throwable>(e) { it.cause }.any { it is CertificateException }) true else null
     } catch (_: Exception) {
         null
     }
 
-    private fun httpGet(url: URL, timeoutMs: Int): String {
-        val c = (url.openConnection() as HttpURLConnection)
-        c.connectTimeout = timeoutMs; c.readTimeout = timeoutMs
-        c.setRequestProperty("User-Agent", "wifi-sentinel")
-        return try {
-            c.inputStream.bufferedReader().use(BufferedReader::readText)
-        } finally {
-            c.disconnect()
-        }
+    private fun fmt(v: Float?) = v?.let { "%.1f".format(Locale.US, it) } ?: "?"
+
+    private companion object {
+        const val SMALL = 64
+        const val LARGE = 1400
     }
 }

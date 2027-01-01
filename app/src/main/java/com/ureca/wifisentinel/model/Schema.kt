@@ -4,9 +4,10 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /**
- * The client-side feature schema — a byte-for-byte mirror of `ws-core`'s
- * `schema.rs`, so a sample written here parses in the Rust tooling and the two
- * collectors (Android phone, macOS) produce one comparable dataset.
+ * The client-side feature schema. It extends `ws-core`'s `schema.rs`: every field
+ * there exists here under the same name, so a sample written here still parses in
+ * the Rust tooling. The fields marked "v2" are new, and the Rust tools ignore them
+ * until they are ported.
  *
  * JSON field names are snake_case to match serde. Kotlin properties stay
  * camelCase and are mapped with @SerialName. Enum wire values match serde's
@@ -32,6 +33,17 @@ enum class Venue {
     @SerialName("campus") CAMPUS,
     @SerialName("home") HOME,
     @SerialName("other") OTHER,
+}
+
+/** Which lab setup produced a rogue sample (A-D in the data-collection diagram). */
+@Serializable
+enum class AttackSetup(val title: String) {
+    @SerialName("none") NONE("None (legit)"),
+    @SerialName("same_ssid") SAME_SSID("A: same name"),
+    @SerialName("new_ssid") NEW_SSID("B: new name"),
+    @SerialName("dns_spoof") DNS_SPOOF("C: DNS spoofing"),
+    @SerialName("fake_portal") FAKE_PORTAL("D: fake login"),
+    @SerialName("other") OTHER("Other"),
 }
 
 @Serializable
@@ -93,6 +105,30 @@ data class ProbeFeatures(
     @SerialName("dns_wildcard") val dnsWildcard: Boolean? = null,
     @SerialName("captive_portal") val captivePortal: Boolean? = null,
     @SerialName("tls_mitm") val tlsMitm: Boolean? = null,
+
+    // ---- v2. Null always means "not measured", never "no".
+    /** "icmp" or "tcp": the two are not directly comparable. */
+    @SerialName("rtt_gateway_method") val rttGatewayMethod: String? = null,
+    @SerialName("rtt_wan_method") val rttWanMethod: String? = null,
+    /** Client isolation: how many of own IP -1/+1 were tried, and whether any answered. */
+    @SerialName("peers_probed") val peersProbed: Int? = null,
+    @SerialName("peer_replied") val peerReplied: Boolean? = null,
+    /** Service discovery answered by the gateway itself. */
+    @SerialName("gw_mdns_replied") val gwMdnsReplied: Boolean? = null,
+    @SerialName("gw_llmnr_replied") val gwLlmnrReplied: Boolean? = null,
+    @SerialName("gw_ssdp_replied") val gwSsdpReplied: Boolean? = null,
+    @SerialName("gw_service_names") val gwServiceNames: List<String> = emptyList(),
+    /** "open", "closed" (refused) or "filtered" (no answer). */
+    @SerialName("gw_port_22") val gwPort22: String? = null,
+    @SerialName("gw_port_53") val gwPort53: String? = null,
+    @SerialName("gw_port_80") val gwPort80: String? = null,
+    @SerialName("gw_ttl") val gwTtl: Int? = null,
+    @SerialName("gw_ttl_class") val gwTtlClass: Int? = null,
+    /** "none", "link_local_only", "ula", "global" or "global_and_ula". */
+    @SerialName("ipv6_ra_prefix_type") val ipv6RaPrefixType: String? = null,
+    /** Extra round-trip time per 1000 extra bytes, to the gateway and to the WAN anchor. */
+    @SerialName("gw_rtt_byte_slope_us_per_kb") val gwRttByteSlopeUsPerKb: Float? = null,
+    @SerialName("rtt_byte_slope_us_per_kb") val rttByteSlopeUsPerKb: Float? = null,
 )
 
 @Serializable
@@ -105,4 +141,11 @@ data class Sample(
     val probe: ProbeFeatures,
     val lat: Double? = null,
     val lon: Double? = null,
+    // ---- v2
+    @SerialName("schema_version") val schemaVersion: Int = 2,
+    /** One physical place, e.g. "starbucks-abington". Split train/test on this. */
+    @SerialName("venue_id") val venueId: String = "",
+    /** One visit to one network. Samples that share it are not independent. */
+    @SerialName("session_id") val sessionId: String = "",
+    @SerialName("attack_setup") val attackSetup: AttackSetup = AttackSetup.NONE,
 )

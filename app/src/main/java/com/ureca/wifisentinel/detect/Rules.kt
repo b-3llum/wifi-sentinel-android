@@ -10,6 +10,7 @@ import com.ureca.wifisentinel.model.Security
  * (and later an LLM explainer) narrates the detector's own reasons.
  *
  * Keep this in lockstep with the Rust version: same codes, weights, thresholds.
+ * One difference is still to be ported there: PORTAL_INTERCEPT below.
  */
 
 enum class Verdict { LEGIT, SUSPICIOUS, ROGUE }
@@ -40,25 +41,30 @@ private const val SUSPICIOUS_AT = 0.30f
 fun assess(s: Sample, ctx: SsidContext = SsidContext()): Assessment {
     val ev = mutableListOf<Evidence>()
 
+    // A login page answers DNS and HTTPS in place of the real servers until you sign
+    // in, on honest networks too. So these checks prove nothing until after login.
+    val portal = s.probe.captivePortal == true
+    val intercepted = s.probe.tlsMitm == true || s.probe.dnsHijack == true || s.probe.dnsWildcard == true
+
     // ---- Tier 1: hard rules (sound) ------------------------------------
-    if (s.probe.tlsMitm == true) {
+    if (!portal && s.probe.tlsMitm == true) {
         ev += Evidence(
             "TLS_MITM", Severity.CRITICAL,
-            "A pinned HTTPS host presented a certificate that did not chain to a public root or " +
-                "did not match its known fingerprint. Only an on-path attacker terminating TLS can " +
-                "cause this; a legitimate AP forwards encrypted bytes it cannot read.",
+            "A known HTTPS host presented a certificate that did not validate for it against the " +
+                "public roots. Something on the path is terminating TLS; a legitimate AP forwards " +
+                "encrypted bytes it cannot read.",
             0.0f, true,
         )
     }
-    if (s.probe.dnsHijack == true) {
+    if (!portal && s.probe.dnsHijack == true) {
         ev += Evidence(
             "DNS_HIJACK", Severity.CRITICAL,
-            "The network's resolver returned an address for a control domain that disagrees with an " +
-                "authenticated DoH answer and is not a known CDN. The network is rewriting DNS.",
+            "The network's resolver returned a private address for a well-known public website. " +
+                "The network is rewriting DNS.",
             0.0f, true,
         )
     }
-    if (s.probe.dnsWildcard == true) {
+    if (!portal && s.probe.dnsWildcard == true) {
         ev += Evidence(
             "DNS_WILDCARD", Severity.CRITICAL,
             "A guaranteed-nonexistent domain resolved to a routable address. A correct resolver " +
@@ -131,6 +137,12 @@ fun assess(s: Sample, ctx: SsidContext = SsidContext()): Assessment {
     if (s.probe.captivePortal == true) add(
         "CAPTIVE_PORTAL", Severity.LOW,
         "A captive portal intercepted the connectivity check.",
+        0.1f,
+    )
+    if (portal && intercepted) add(
+        "PORTAL_INTERCEPT", Severity.LOW,
+        "DNS or HTTPS is being intercepted, which is normal while a login page is active. " +
+            "Sign in and run the probe again to judge this network.",
         0.1f,
     )
 

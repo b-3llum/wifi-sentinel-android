@@ -25,10 +25,11 @@ import com.ureca.wifisentinel.data.DatasetWriter
 import com.ureca.wifisentinel.detect.*
 import com.ureca.wifisentinel.model.*
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 /**
  * Single-screen collector: label the network you're on, Run probe, read the
- * on-device verdict + evidence, Save. Detection-only — nothing is transmitted.
+ * on-device verdict + evidence, Save. Detection-only: ordinary client traffic.
  */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -36,6 +37,12 @@ class MainActivity : ComponentActivity() {
         setContent { MaterialTheme(colorScheme = darkColorScheme()) { CollectScreen() } }
     }
 }
+
+/** One completed probe run, with the scan data taken at the same moment. */
+private class ProbeRun(val timestamp: Long, val scan: ScanFeatures, val probe: ProbeFeatures)
+
+/** One stay on one network. */
+private class Session(val network: String, val id: String = UUID.randomUUID().toString().take(8))
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -53,27 +60,34 @@ fun CollectScreen() {
         )
     }
     val permLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { hasLoc = it }
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { hasLoc = it[Manifest.permission.ACCESS_FINE_LOCATION] == true }
 
     var label by remember { mutableStateOf(Label.UNKNOWN) }
     var venue by remember { mutableStateOf(Venue.CAFE) }
     var ssid by remember { mutableStateOf("") }
     var bssid by remember { mutableStateOf("") }
     var security by remember { mutableStateOf(Security.OPEN) }
-    var probe by remember { mutableStateOf<ProbeFeatures?>(null) }
+    var venueId by remember { mutableStateOf("") }
+    var attack by remember { mutableStateOf(AttackSetup.NONE) }
+    // What one probe run measured. SSID/BSSID are snapshotted with it, never carried over.
+    var run by remember { mutableStateOf<ProbeRun?>(null) }
+    var session by remember { mutableStateOf<Session?>(null) }
     var busy by remember { mutableStateOf(false) }
     var log by remember { mutableStateOf(listOf<String>()) }
     var saved by remember { mutableIntStateOf(writer.count()) }
     var saveMsg by remember { mutableStateOf("") }
 
-    val sample: Sample? = probe?.let {
+    val sample: Sample? = run?.let {
         Sample(
-            timestamp = System.currentTimeMillis() / 1000,
+            timestamp = it.timestamp,
             collector = "android",
             label = label, venue = venue,
-            scan = ScanFeatures(ssid, bssid.trim().lowercase(), 0, 0, security),
-            probe = it,
+            scan = it.scan.copy(ssid = ssid, bssid = bssid.trim().lowercase(), security = security),
+            probe = it.probe,
+            venueId = venueId.trim().lowercase(),
+            sessionId = session?.id.orEmpty(),
+            attackSetup = if (label == Label.ROGUE) attack else AttackSetup.NONE,
         )
     }
     val assessment = sample?.let { assess(it) }
@@ -87,14 +101,19 @@ fun CollectScreen() {
             fontSize = 12.sp, color = Color.Gray)
 
         if (!hasLoc) {
-            Button(onClick = { permLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION) }) {
-                Text("Grant location (needed to read SSID/BSSID)")
+            Button(onClick = { permLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) }) {
+                Text("Grant precise location (needed to read SSID/BSSID)")
             }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             EnumDropdown("Label", label, Label.entries) { label = it }
             EnumDropdown("Venue", venue, Venue.entries) { venue = it }
+        }
+        OutlinedTextField(venueId, { venueId = it }, label = { Text("Venue ID (one per place, e.g. starbucks-abington)") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+        if (label == Label.ROGUE) {
+            EnumDropdown("Attack setup", attack, AttackSetup.entries, AttackSetup::title) { attack = it }
         }
         OutlinedTextField(ssid, { ssid = it }, label = { Text("SSID") }, singleLine = true,
             modifier = Modifier.fillMaxWidth())
@@ -106,16 +125,36 @@ fun CollectScreen() {
 
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Button(enabled = !busy, onClick = {
-                busy = true; saveMsg = ""
+                busy = true; saveMsg = ""; run = null
                 scope.launch {
-                    if (hasLoc) {
-                        val sc = scanner.currentNetwork()
-                        if (ssid.isEmpty()) ssid = sc.ssid
-                        if (bssid.isEmpty()) bssid = sc.bssid
-                        security = sc.security
+                    try {
+                        val net = engine.wifiNetwork()
+                        if (net == null) {
+                            log = listOf("not connected to Wi-Fi")
+                            return@launch
+                        }
+                        val before = if (hasLoc) scanner.currentNetwork() else null
+                        val key = "$net|${before?.ssid.orEmpty()}"
+                        if (session?.network != key) {
+                            // New network: nothing typed for the last one may carry over.
+                            if (session != null) { label = Label.UNKNOWN; attack = AttackSetup.NONE; ssid = ""; bssid = "" }
+                            session = Session(key)
+                        }
+                        if (before != null && before.ssid.isNotEmpty()) {
+                            ssid = before.ssid; bssid = before.bssid; security = before.security
+                        }
+                        val started = System.currentTimeMillis() / 1000
+                        val (p, lg) = engine.collect(net)
+                        val after = if (hasLoc) scanner.currentNetwork().ssid else null
+                        if (engine.wifiNetwork() != net || after != before?.ssid) {
+                            log = listOf("the Wi-Fi network changed during the probe, run it again")
+                            return@launch
+                        }
+                        log = lg
+                        run = ProbeRun(started, before ?: ScanFeatures(ssid, bssid, 0, 0, security), p)
+                    } finally {
+                        busy = false
                     }
-                    val (p, lg) = engine.collect()
-                    probe = p; log = lg; busy = false
                 }
             }) { Text("▶ Run probe") }
             if (busy) CircularProgressIndicator(Modifier.size(22.dp))
@@ -147,15 +186,17 @@ fun CollectScreen() {
                 }
             }
             HorizontalDivider()
-            val canSave = ssid.isNotBlank() && label != Label.UNKNOWN
+            val canSave = ssid.isNotBlank() && label != Label.UNKNOWN && venueId.isNotBlank() &&
+                (label != Label.ROGUE || attack != AttackSetup.NONE)
             Button(enabled = canSave, onClick = {
-                sample?.let { saved = writer.append(it, assessment); saveMsg = "saved · $saved total" }
+                sample?.let { saved = writer.append(it, assessment); saveMsg = "saved · $saved total"; run = null }
             }) { Text("💾 Save sample") }
-            if (!canSave) Text("set an SSID and a non-Unknown label to save", fontSize = 11.sp, color = Color.Gray)
-            if (saveMsg.isNotEmpty()) Text(saveMsg, color = Color(0xFF3CBE5A), fontSize = 12.sp)
+            if (!canSave) Text("to save, set an SSID, a label, a venue ID and, for Rogue, the attack setup", fontSize = 11.sp, color = Color.Gray)
         } else {
             Text("run a probe to see the assessment", color = Color.Gray)
         }
+
+        if (saveMsg.isNotEmpty()) Text(saveMsg, color = Color(0xFF3CBE5A), fontSize = 12.sp)
 
         if (log.isNotEmpty()) {
             HorizontalDivider()
@@ -167,17 +208,19 @@ fun CollectScreen() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun <T : Enum<T>> EnumDropdown(title: String, value: T, options: List<T>, onPick: (T) -> Unit) {
+fun <T : Enum<T>> EnumDropdown(
+    title: String, value: T, options: List<T>, text: (T) -> String = { it.name }, onPick: (T) -> Unit,
+) {
     var open by remember { mutableStateOf(false) }
     ExposedDropdownMenuBox(expanded = open, onExpandedChange = { open = it }) {
         OutlinedTextField(
-            value = value.name, onValueChange = {}, readOnly = true, label = { Text(title) },
+            value = text(value), onValueChange = {}, readOnly = true, label = { Text(title) },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = open) },
             modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable).width(170.dp),
         )
         ExposedDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             options.forEach { opt ->
-                DropdownMenuItem(text = { Text(opt.name) }, onClick = { onPick(opt); open = false })
+                DropdownMenuItem(text = { Text(text(opt)) }, onClick = { onPick(opt); open = false })
             }
         }
     }

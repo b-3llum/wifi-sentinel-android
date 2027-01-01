@@ -30,7 +30,7 @@ class WifiScanner(private val ctx: Context) {
             bssid = bssid,
             rssiDbm = info.rssi,
             frequencyMhz = info.frequency,
-            security = mine?.let { securityOf(it.capabilities) } ?: Security.OPEN,
+            security = mine?.let { securityOf(it.capabilities) } ?: Security.OTHER, // unknown, not open
             beaconInterval = null,
             siblingsSameSsid = siblings.coerceAtLeast(1),
             timesSeen = 1,
@@ -40,6 +40,7 @@ class WifiScanner(private val ctx: Context) {
     private fun securityOf(caps: String): Security {
         val c = caps.uppercase()
         return when {
+            c.contains("OWE") -> Security.OTHER // "enhanced open": encrypted, no password
             c.contains("SAE") || c.contains("WPA3") -> Security.WPA3
             c.contains("EAP") -> Security.WPA2_ENTERPRISE
             c.contains("WPA2") || c.contains("RSN") || c.contains("PSK") -> Security.WPA2_PSK
